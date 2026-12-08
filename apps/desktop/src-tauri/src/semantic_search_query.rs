@@ -10,22 +10,32 @@
 //! keyword-only with no regression, exactly the **default-on but model-gated**
 //! shape of local transcription/OCR. Mnema never auto-downloads a model.
 //!
-//! The loaded model is cached in [`SemanticQueryEmbedderState`] so repeated
-//! searches (every keystroke) reuse one embedder rather than reloading the model;
-//! a Settings model switch reloads it because the cache remembers which
+//! Search uses the ONE process-wide model instance the background indexers use
+//! (`load_embedder`) — never a second copy of the weights. They yield to it: every
+//! embed here stamps `note_search_embed`, and the background paths hold off while a
+//! search is active. [`SemanticQueryEmbedderState`] keeps that instance warm across
+//! keystrokes and lets go [`QUERY_EMBEDDER_IDLE_RELEASE`] after the last search; a
+//! Settings model switch reloads it because the cache remembers which
 //! provider/model it holds. The embed runs on a blocking thread because the candle
 //! forward is synchronous model work (Metal GPU on macOS / candle-CPU elsewhere)
 //! that must stay off the tokio reactor (ADR 0037).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use semantic_search::EmbedKind;
 use tauri::Manager;
 
 use crate::semantic_search_worker::{
-    effective_semantic_search_settings, load_embedder_private, resolve_selected_descriptor,
-    selected_model_available, LoadedEmbedder,
+    effective_semantic_search_settings, load_embedder, note_search_embed, remaining_of,
+    resolve_selected_descriptor, search_embed_idle_for, selected_model_available, LoadedEmbedder,
 };
+
+/// How long after the last search the query cache lets go of the model. Its `Arc`
+/// is the shared instance, so holding it costs nothing while a background indexer
+/// is also using it — this only bounds how long search alone keeps it resident.
+const QUERY_EMBEDDER_IDLE_RELEASE: Duration = Duration::from_secs(300);
 
 /// The cached query embedder, shared as Tauri managed state across `search_capture`
 /// calls. `None` until the first search runs with an installed model. A model
@@ -43,6 +53,8 @@ use crate::semantic_search_worker::{
 pub struct SemanticQueryEmbedderState {
     cached: Mutex<Option<std::sync::Arc<LoadedEmbedder>>>,
     load_lock: tokio::sync::Mutex<()>,
+    /// Whether the idle-release task is running (at most one per warm stretch).
+    idle_release_armed: AtomicBool,
 }
 
 impl SemanticQueryEmbedderState {
@@ -55,11 +67,10 @@ impl SemanticQueryEmbedderState {
 /// provider/model AND still inside the shared warm cap
 /// ([`MAX_EMBEDDER_WARM_LIFETIME`](crate::semantic_search_worker::MAX_EMBEDDER_WARM_LIFETIME)).
 ///
-/// The staleness half is not an optimization: this cache is the only holder of the
-/// process-wide `Arc` with no idle-drop and no per-pass recycle, so a stale `Arc`
-/// kept here pins the instance — and, on macOS, candle's never-swept Metal buffer
-/// pool — for the whole process lifetime, which makes both workers' recycle free
-/// nothing and leaves a second full model resident once they reload.
+/// The staleness half is not an optimization: a stale `Arc` kept here pins the
+/// instance — and, on macOS, candle's never-swept Metal buffer pool — so both
+/// workers' recycle would free nothing and their reload would leave a second full
+/// model resident until this cache's idle release.
 /// `warm_for` is a `Duration` (`loaded_at.elapsed()`), not the `Instant`, so the
 /// boundary is testable without winding a real clock back — `Instant::checked_sub`
 /// returns `None` on a host whose uptime is under the cap.
@@ -122,6 +133,10 @@ pub async fn embed_search_query(
 
     let descriptor = resolve_selected_descriptor(&settings)?;
 
+    // Stamped before the load lock so the background indexers stop starting new
+    // batches as early as possible; stamped again once the embed returns.
+    note_search_embed();
+
     // Serialize the load→embed→restore region with the async load lock so two
     // searches racing a cold load (or model-switch reload) do not each pay the
     // heavy `load_embedder` cost: a concurrent search awaits the in-flight load
@@ -159,12 +174,9 @@ pub async fn embed_search_query(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let loaded = match cached {
             Some(loaded) => loaded,
-            // A PRIVATE instance, not the shared background one: a search does not
-            // take `BACKGROUND_EMBED_SLOT`, so sharing the sweep's candle device
-            // would queue its kernels behind the sweep's on one device lock
-            // (measured p50 92ms -> 310ms, p95 233ms -> 995ms). See
-            // `load_embedder_private`.
-            None => match load_embedder_private(&app_data_dir, &descriptor) {
+            // The shared instance: free when a background indexer already has it
+            // warm, and never a second copy of the weights.
+            None => match load_embedder(&app_data_dir, &descriptor) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     crate::native_capture::debug_log::log_warn(format!(
@@ -199,18 +211,16 @@ pub async fn embed_search_query(
         }
     };
 
+    note_search_embed();
+
     // Restore the embedder for the next search — unless it is already warm past the
-    // shared cap, in which case drop the `Arc` here instead of parking it. This
-    // holder has no idle timer of its own, so a cached stale `Arc` would otherwise
-    // sit until the *next* search (which may never come) and pin the process-wide
-    // instance, making both workers' recycle free nothing.
-    //
-    // ponytail: only re-checked around a search. A model loaded for one search and
-    // never searched again stays resident until the next search; add an idle sweep
-    // if that shows up in a real footprint measurement.
+    // shared cap, in which case drop the `Arc` here instead of parking it. A parked
+    // one is let go by the idle-release task once searching stops.
     if !loaded.is_stale() {
         let mut guard = state.cached.lock().unwrap_or_else(|poison| poison.into_inner());
         *guard = Some(loaded);
+        drop(guard);
+        arm_idle_release(app_handle, state);
     }
 
     match vector {
@@ -236,12 +246,50 @@ pub async fn embed_search_query(
     }
 }
 
+/// Start the task that drops the cached embedder [`QUERY_EMBEDDER_IDLE_RELEASE`]
+/// after the last search, unless one is already running. Without it a single
+/// search would keep the model resident until the next one, which may never come.
+fn arm_idle_release(app_handle: &tauri::AppHandle, state: &SemanticQueryEmbedderState) {
+    if state.idle_release_armed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_handle.state::<SemanticQueryEmbedderState>();
+        let release_due_in = || {
+            search_embed_idle_for().and_then(|idle| remaining_of(QUERY_EMBEDDER_IDLE_RELEASE, idle))
+        };
+        loop {
+            if let Some(wait) = release_due_in() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            // Re-check under the load lock: a search holds it from take to restore
+            // (and across its own `arm_idle_release`), so clearing + disarming here
+            // can never interleave with one.
+            let _load_guard = state.load_lock.lock().await;
+            if release_due_in().is_some() {
+                continue;
+            }
+            let released = state
+                .cached
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            state.idle_release_armed.store(false, Ordering::Release);
+            // Freed outside the std mutex; if a background indexer still holds the
+            // instance this only drops a reference.
+            drop(released);
+            break;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::semantic_search_worker::MAX_EMBEDDER_WARM_LIFETIME;
     use capture_types::default_semantic_search_settings;
-    use std::time::Duration;
 
     fn nomic_descriptor() -> semantic_search::SemanticSearchModelDescriptor {
         resolve_selected_descriptor(&default_semantic_search_settings())
@@ -269,11 +317,10 @@ mod tests {
             &descriptor
         ));
 
-        // ...and so is an instance warm past the shared cap. This holder has no
-        // idle-drop and no per-pass recycle, so keeping its `Arc` past the cap pins
-        // the process-wide embedder (and candle's never-swept Metal buffer pool) for
-        // the process lifetime: both workers' recycle then frees nothing, and their
-        // reload leaves a SECOND full model resident.
+        // ...and so is an instance warm past the shared cap: keeping its `Arc` past
+        // the cap pins the process-wide embedder (and candle's never-swept Metal
+        // buffer pool), so both workers' recycle frees nothing and their reload
+        // leaves a SECOND full model resident.
         assert!(
             !cached_embedder_is_reusable(
                 &descriptor.provider,
@@ -284,6 +331,20 @@ mod tests {
             "a query embedder warm past MAX_EMBEDDER_WARM_LIFETIME must be dropped, \
              not pinned forever"
         );
+    }
+
+    /// The one rule behind both timers: the background indexers' search-priority
+    /// hold-off and this cache's idle release.
+    #[test]
+    fn a_window_has_time_left_only_until_it_has_fully_elapsed() {
+        let window = Duration::from_secs(2);
+        assert_eq!(remaining_of(window, Duration::ZERO), Some(window));
+        assert_eq!(
+            remaining_of(window, Duration::from_millis(1500)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(remaining_of(window, window), None);
+        assert_eq!(remaining_of(window, Duration::from_secs(60)), None);
     }
 
     /// `gte-modernbert-base` shares nomic's 768-dim width, so a dimension check

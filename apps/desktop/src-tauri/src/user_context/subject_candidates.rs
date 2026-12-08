@@ -120,10 +120,7 @@ pub(crate) async fn select_semantic_subject_candidates(
     // embedders case that slot exists to prevent (measured +38% GPU power, +9 °C),
     // and — since `load_embedder` hands both the SAME candle device — it also
     // serializes them on candle's device lock with neither side pacing for the other.
-    let _embed_slot = crate::semantic_search_worker::BACKGROUND_EMBED_SLOT
-        .acquire()
-        .await
-        .ok();
+    let _embed_slot = crate::semantic_search_worker::acquire_background_embed_slot().await;
 
     // Embed all Activity texts as QUERIES (they are queries against the stored
     // Document-kind Subject corpus) on a blocking thread. Load the embedder once
