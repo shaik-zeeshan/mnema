@@ -26,7 +26,7 @@ use tauri::Manager;
 
 use crate::semantic_search_worker::{
     effective_semantic_search_settings, load_embedder, resolve_selected_descriptor,
-    selected_model_available, LoadedEmbedder, BACKGROUND_EMBED_SLOT,
+    acquire_background_embed_slot, selected_model_available, LoadedEmbedder,
 };
 
 /// Cosine at/above which two same-subject statements are one belief, per model.
@@ -171,7 +171,7 @@ impl DuplicateGuard {
                 return None;
             };
             // Same slot as the other background embed paths (see BACKGROUND_EMBED_SLOT).
-            let slot = BACKGROUND_EMBED_SLOT.acquire().await.ok();
+            let slot = acquire_background_embed_slot().await;
             let loaded =
                 tauri::async_runtime::spawn_blocking(move || load_embedder(&dir, &descriptor))
                     .await;

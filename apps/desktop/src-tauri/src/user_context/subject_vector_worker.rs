@@ -423,10 +423,7 @@ async fn run_sweep_pass(
     // never embed concurrently — see
     // `crate::semantic_search_worker::BACKGROUND_EMBED_SLOT` for the measured cost
     // of letting them overlap (+38% GPU power, +9°C).
-    let _embed_slot = crate::semantic_search_worker::BACKGROUND_EMBED_SLOT
-        .acquire()
-        .await
-        .ok();
+    let _embed_slot = crate::semantic_search_worker::acquire_background_embed_slot().await;
 
     let app_data_dir_for_task = app_data_dir.clone();
     let descriptor_for_task = descriptor.clone();
